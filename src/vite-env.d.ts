@@ -1,2 +1,1 @@
-declare module 'html2pdf.js';
-declare module 'epubjs/lib/index';
+/// <reference types="vite/client" />
