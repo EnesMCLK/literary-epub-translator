@@ -216,21 +216,25 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 <div className="flex items-center gap-2">
                   <div
                     className={`w-2.5 h-2.5 rounded-full ${
-                      hasActiveKey
+                      isKeyVerified
                         ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.5)]'
                         : 'bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.5)]'
                     }`}
                   />
                   <span
                     className={`text-[10px] font-black uppercase tracking-wider ${
-                      hasActiveKey ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500 dark:text-slate-300'
+                      isKeyVerified ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500 dark:text-slate-300'
                     }`}
                   >
-                    {hasActiveKey ? (isPaidTier ? t.paidMode : t.tierFree || 'Free Tier') : t.freeMode}
+                    {isKeyVerified
+                      ? (isPaidTier ? t.paidMode : t.tierFree || 'Free Tier')
+                      : hasActiveKey
+                        ? (t.verifyToUnlock || 'Verification Required')
+                        : t.freeMode}
                   </span>
                 </div>
                 <div className="p-1.5 bg-slate-50 dark:bg-slate-900 rounded-lg">
-                  {hasActiveKey ? (
+                  {isKeyVerified ? (
                     <Unlock size={13} className="text-indigo-500" />
                   ) : (
                     <Lock size={13} className="text-slate-400" />

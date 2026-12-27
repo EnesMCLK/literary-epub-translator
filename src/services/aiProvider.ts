@@ -62,14 +62,77 @@ function normalizeBaseUrl(rawUrl: string, fallback: string): string {
   return chosen;
 }
 
+function extractGoogleApiErrorDetails(err: unknown): { status?: number; message: string; reason?: string } {
+  if (!err || typeof err !== 'object') {
+    return { message: String(err) };
+  }
+  const e = err as {
+    statusCode?: number;
+    status?: number;
+    body?: string;
+    message?: string;
+    error?: unknown;
+  };
+  const status = typeof e.statusCode === 'number' ? e.statusCode : typeof e.status === 'number' ? e.status : undefined;
+
+  // @google/genai >= 3.x wraps HTTP errors in Speakeasy APIError with raw JSON in `body`
+  // and a useless generic `message` ("400 API error occurred: {\"httpMeta\":...}")
+  if (typeof e.body === 'string' && e.body.trim()) {
+    try {
+      const parsed = JSON.parse(e.body) as unknown;
+      const errObj = Array.isArray(parsed)
+        ? (parsed[0] as { error?: { message?: string; status?: string; details?: Array<{ reason?: string }> } })?.error
+        : (parsed as { error?: { message?: string; status?: string; details?: Array<{ reason?: string }> } })?.error;
+      if (errObj?.message) {
+        const reason = errObj.details?.find((d) => d?.reason)?.reason || errObj.status;
+        return { status, message: errObj.message, reason };
+      }
+      return { status, message: e.body.slice(0, 300) };
+    } catch {
+      return { status, message: e.body.slice(0, 300) };
+    }
+  }
+
+  return { status, message: e.message || String(err) };
+}
+
+function cleanApiKey(raw: string): string {
+  return raw.trim().replace(/^['"]|['"]$/g, '').trim();
+}
+
+function extractHttpErrorMessage(bodyText: string): string {
+  if (!bodyText) return '';
+  try {
+    const parsed = JSON.parse(bodyText) as unknown;
+    const obj = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (obj && typeof obj === 'object') {
+      const o = obj as { error?: { message?: string } | string; message?: string };
+      if (typeof o.error === 'string') return o.error;
+      if (o.error && typeof o.error === 'object' && typeof o.error.message === 'string') return o.error.message;
+      if (typeof o.message === 'string') return o.message;
+    }
+  } catch {
+    // Plain text error body
+  }
+  return bodyText.slice(0, 300);
+}
+
 function classifyHttpError(
   providerId: AIProviderId,
   status: number,
   bodyText: string
 ): AIProviderError {
-  const lower = bodyText.toLowerCase();
+  const cleanMsg = extractHttpErrorMessage(bodyText) || `HTTP ${status}`;
+  const lower = `${bodyText} ${cleanMsg}`.toLowerCase();
 
-  if (status === 401 || status === 403 || lower.includes('invalid api key') || lower.includes('authentication')) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('authentication')
+  ) {
     if (lower.includes('cors')) {
       return new AIProviderError(
         providerId,
@@ -81,7 +144,7 @@ function classifyHttpError(
     return new AIProviderError(
       providerId,
       'AUTH_ERROR',
-      `API_KEY_INVALID: ${PROVIDERS[providerId].name} rejected the API key (HTTP ${status}).`,
+      `${PROVIDERS[providerId].name}: ${cleanMsg}`,
       { status, retryable: false }
     );
   }
@@ -90,7 +153,7 @@ function classifyHttpError(
     return new AIProviderError(
       providerId,
       'QUOTA_EXCEEDED',
-      `API_QUOTA_EXCEEDED (HTTP ${status}): ${bodyText.slice(0, 240)}`,
+      `API_QUOTA_EXCEEDED (HTTP ${status}): ${cleanMsg}`,
       { status, retryable: true }
     );
   }
@@ -99,7 +162,7 @@ function classifyHttpError(
     return new AIProviderError(
       providerId,
       'MODEL_NOT_FOUND',
-      `Model not found on ${PROVIDERS[providerId].name} (HTTP ${status}): ${bodyText.slice(0, 240)}`,
+      `${PROVIDERS[providerId].name} model not found (HTTP ${status}): ${cleanMsg}`,
       { status, retryable: false }
     );
   }
@@ -108,7 +171,7 @@ function classifyHttpError(
     return new AIProviderError(
       providerId,
       'SERVER_ERROR',
-      `${PROVIDERS[providerId].name} server error (HTTP ${status}): ${bodyText.slice(0, 240)}`,
+      `${PROVIDERS[providerId].name} server error (HTTP ${status}): ${cleanMsg}`,
       { status, retryable: true }
     );
   }
@@ -116,7 +179,7 @@ function classifyHttpError(
   return new AIProviderError(
     providerId,
     'BAD_REQUEST',
-    `${PROVIDERS[providerId].name} request error (HTTP ${status}): ${bodyText.slice(0, 240)}`,
+    `${PROVIDERS[providerId].name} (HTTP ${status}): ${cleanMsg}`,
     { status, retryable: false }
   );
 }
@@ -166,7 +229,7 @@ class GoogleInteractionsAdapter implements AIProviderClient {
   constructor(config: AIProviderClientConfig) {
     this.providerId = config.providerId;
     this.modelId = config.modelId;
-    this.apiKey = config.apiKey;
+    this.apiKey = cleanApiKey(config.apiKey);
   }
 
   async generate(req: LLMGenerateRequest): Promise<LLMGenerateResponse> {
@@ -181,9 +244,6 @@ class GoogleInteractionsAdapter implements AIProviderClient {
 
     const executeCall = async (foldSystemIntoInput: boolean, disableJsonFormat: boolean) => {
       const generationConfig: Record<string, unknown> = {};
-      if (req.temperature !== undefined) {
-        generationConfig.temperature = req.temperature;
-      }
       if (req.maxOutputTokens !== undefined) {
         generationConfig.max_output_tokens = req.maxOutputTokens;
       }
@@ -192,17 +252,13 @@ class GoogleInteractionsAdapter implements AIProviderClient {
         ? `${req.systemInstruction}\n\n---\n\n${req.prompt}`
         : req.prompt;
 
+      // Safety thresholds default to Off for Gemini 2.5+ and newer models per official docs.
+      // Omitting deprecated temperature and redundant safety_settings prevents spurious HTTP 400 errors.
       const params: Parameters<typeof ai.interactions.create>[0] & { stream: false } = {
         model: this.modelId,
         input: inputContent,
         store: false,
         stream: false,
-        safety_settings: [
-          { type: 'harassment', threshold: 'block_none' },
-          { type: 'hate_speech', threshold: 'block_none' },
-          { type: 'sexually_explicit', threshold: 'block_none' },
-          { type: 'dangerous_content', threshold: 'block_none' },
-        ],
       };
 
       if (!foldSystemIntoInput && req.systemInstruction) {
@@ -263,13 +319,15 @@ class GoogleInteractionsAdapter implements AIProviderClient {
       return await executeCall(false, false);
     } catch (err: unknown) {
       if (err instanceof AIProviderError) throw err;
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const lower = rawMsg.toLowerCase();
+      const details = extractGoogleApiErrorDetails(err);
+      const lower = `${details.message} ${details.reason || ''}`.toLowerCase();
 
       // Gemma models on some tiers reject system_instruction or JSON response_format; retry gracefully by folding
       if (
         (this.providerId === 'gemma' || this.modelId.toLowerCase().includes('gemma')) &&
-        (lower.includes('400') || lower.includes('developer instruction') || lower.includes('response_format') || lower.includes('unsupported'))
+        (details.status === 400 || lower.includes('developer instruction') || lower.includes('response_format') || lower.includes('unsupported')) &&
+        !lower.includes('api_key_invalid') &&
+        !lower.includes('api key not valid')
       ) {
         try {
           return await executeCall(true, true);
@@ -284,42 +342,52 @@ class GoogleInteractionsAdapter implements AIProviderClient {
 
   private normalizeSdkError(err: unknown): AIProviderError {
     if (err instanceof AIProviderError) return err;
-    const msg = err instanceof Error ? err.message : String(err);
-    const lower = msg.toLowerCase();
+    const { status, message, reason } = extractGoogleApiErrorDetails(err);
+    const lower = `${message} ${reason || ''}`.toLowerCase();
 
-    if (lower.includes('abort') || msg === 'Stopped.') {
+    if (lower.includes('abort') || message === 'Stopped.') {
       return new AIProviderError(this.providerId, 'ABORTED', 'Stopped.', { retryable: false });
     }
-    if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('rate limit')) {
-      return new AIProviderError(this.providerId, 'QUOTA_EXCEEDED', `API_QUOTA_EXCEEDED: ${msg}`, {
+    if (status === 429 || lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('rate limit')) {
+      return new AIProviderError(this.providerId, 'QUOTA_EXCEEDED', `API_QUOTA_EXCEEDED: ${message}`, {
         status: 429,
         retryable: true,
       });
     }
-    if (lower.includes('401') || lower.includes('403') || lower.includes('api key') || lower.includes('permission_denied')) {
-      return new AIProviderError(this.providerId, 'AUTH_ERROR', `API_KEY_INVALID: ${msg}`, {
-        status: 403,
+    if (
+      status === 401 ||
+      status === 403 ||
+      reason === 'API_KEY_INVALID' ||
+      lower.includes('api key not valid') ||
+      lower.includes('api_key_invalid') ||
+      lower.includes('permission_denied')
+    ) {
+      return new AIProviderError(this.providerId, 'AUTH_ERROR', message, {
+        status: status ?? 400,
         retryable: false,
       });
     }
-    if (lower.includes('404') || lower.includes('not found') || lower.includes('unsupported model')) {
-      return new AIProviderError(this.providerId, 'MODEL_NOT_FOUND', msg, {
+    if (status === 404 || lower.includes('not found') || lower.includes('unsupported model')) {
+      return new AIProviderError(this.providerId, 'MODEL_NOT_FOUND', message, {
         status: 404,
         retryable: false,
       });
     }
-    if (lower.includes('500') || lower.includes('503') || lower.includes('internal') || lower.includes('unavailable')) {
-      return new AIProviderError(this.providerId, 'SERVER_ERROR', msg, {
-        status: 500,
+    if ((status !== undefined && status >= 500) || lower.includes('internal') || lower.includes('unavailable')) {
+      return new AIProviderError(this.providerId, 'SERVER_ERROR', message, {
+        status: status ?? 500,
         retryable: true,
       });
     }
     if (lower.includes('failed to fetch') || lower.includes('networkerror')) {
-      return new AIProviderError(this.providerId, 'CORS_OR_NETWORK', `Network error contacting Google API: ${msg}`, {
+      return new AIProviderError(this.providerId, 'CORS_OR_NETWORK', `Network error contacting Google API: ${message}`, {
         retryable: true,
       });
     }
-    return new AIProviderError(this.providerId, 'UNKNOWN', msg, { retryable: false });
+    return new AIProviderError(this.providerId, status === 400 ? 'BAD_REQUEST' : 'UNKNOWN', message, {
+      status,
+      retryable: false,
+    });
   }
 }
 
@@ -336,7 +404,7 @@ class OpenAICompatibleAdapter implements AIProviderClient {
   constructor(config: AIProviderClientConfig) {
     this.providerId = config.providerId;
     this.modelId = config.modelId;
-    this.apiKey = config.apiKey;
+    this.apiKey = cleanApiKey(config.apiKey);
     const defaultBase = PROVIDERS[config.providerId].defaultBaseUrl || 'http://localhost:11434/v1';
     this.baseUrl = normalizeBaseUrl(config.baseUrl || '', defaultBase);
   }
@@ -464,7 +532,7 @@ class AnthropicAdapter implements AIProviderClient {
 
   constructor(config: AIProviderClientConfig) {
     this.modelId = config.modelId;
-    this.apiKey = config.apiKey;
+    this.apiKey = cleanApiKey(config.apiKey);
     this.baseUrl = normalizeBaseUrl(config.baseUrl || '', PROVIDERS.anthropic.defaultBaseUrl);
   }
 
@@ -590,25 +658,116 @@ export function createAIProviderClient(config: AIProviderClientConfig): AIProvid
 }
 
 /**
- * Runs a lightweight live connection verification ping against the configured provider and model.
+ * Runs a fast, accurate, zero-waste connection verification against the configured provider.
+ * - For Google Gemini / Gemma (AI Studio): calls lightweight GET /v1beta/models (0 tokens, works for both Free & Paid keys,
+ *   returns exact JSON error message instead of opaque SDK httpMeta wrapper).
+ * - For OpenAI-compatible endpoints: probes GET /models first (0 tokens), falling back to a minimal chat ping if unsupported.
+ * - For Anthropic: sends a minimal /v1/messages ping with direct-browser CORS header.
  */
 export async function verifyProviderConnection(config: AIProviderClientConfig): Promise<{
   ok: boolean;
   errorCode?: AIErrorCode;
   message?: string;
 }> {
+  const cleanedKey = cleanApiKey(config.apiKey);
+  const cleanedBase = (config.baseUrl || '').trim().replace(/\/+$/, '');
+  const isGoogleNative =
+    (config.providerId === 'google' || (config.providerId === 'gemma' && !cleanedBase));
+
+  // 1. Google AI Studio (Gemini & Gemma): zero-token key validation via GET /v1beta/models
+  if (isGoogleNative) {
+    if (!cleanedKey || cleanedKey === 'AI_BROWSER_PLACEHOLDER_KEY') {
+      return { ok: false, errorCode: 'AUTH_ERROR', message: 'Missing Google API key.' };
+    }
+    const { controller, cleanup, wasTimedOut } = createAbortRace(15_000);
+    try {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=20', {
+        method: 'GET',
+        headers: { 'x-goog-api-key': cleanedKey },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const bodyText = await res.text().catch(() => res.statusText);
+        const classified = classifyHttpError(config.providerId, res.status, bodyText);
+        if (classified.code === 'QUOTA_EXCEEDED') {
+          return { ok: true, errorCode: classified.code, message: classified.message };
+        }
+        return { ok: false, errorCode: classified.code, message: classified.message };
+      }
+      return { ok: true };
+    } catch (err: unknown) {
+      if (wasTimedOut()) {
+        return { ok: false, errorCode: 'TIMEOUT', message: 'Google API verification timed out.' };
+      }
+      return {
+        ok: false,
+        errorCode: 'CORS_OR_NETWORK',
+        message: `Network error contacting Google API: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  // 2. OpenAI-compatible providers (OpenAI, DeepSeek, Qwen, custom/local Gemma): zero-token GET /models probe
+  const isOpenAICompat =
+    config.providerId === 'openai' ||
+    config.providerId === 'deepseek' ||
+    config.providerId === 'qwen' ||
+    (config.providerId === 'gemma' && Boolean(cleanedBase));
+
+  if (isOpenAICompat) {
+    const base = cleanedBase || PROVIDERS[config.providerId].defaultBaseUrl;
+    if (!cleanedKey && !isLocalhostUrl(base)) {
+      return {
+        ok: false,
+        errorCode: 'AUTH_ERROR',
+        message: `Missing ${PROVIDERS[config.providerId].name} API key.`,
+      };
+    }
+    const modelsUrl = base.replace(/\/chat\/completions$/, '') + '/models';
+    const headers: Record<string, string> = {};
+    if (cleanedKey) headers.Authorization = `Bearer ${cleanedKey}`;
+
+    const { controller, cleanup, wasTimedOut } = createAbortRace(15_000);
+    try {
+      const res = await fetch(modelsUrl, { method: 'GET', headers, signal: controller.signal });
+      if (res.ok) {
+        return { ok: true };
+      }
+      if (res.status !== 404 && res.status !== 405) {
+        const bodyText = await res.text().catch(() => res.statusText);
+        const classified = classifyHttpError(config.providerId, res.status, bodyText);
+        if (classified.code === 'QUOTA_EXCEEDED') {
+          return { ok: true, errorCode: classified.code, message: classified.message };
+        }
+        return { ok: false, errorCode: classified.code, message: classified.message };
+      }
+    } catch (err: unknown) {
+      if (wasTimedOut()) {
+        return { ok: false, errorCode: 'TIMEOUT', message: `${PROVIDERS[config.providerId].name} verification timed out.` };
+      }
+      return {
+        ok: false,
+        errorCode: 'CORS_OR_NETWORK',
+        message: `CORS_BLOCKED: Direct browser request to ${PROVIDERS[config.providerId].name} failed. Configure a CORS-enabled Custom Base URL / Proxy in Settings.`,
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  // 3. Fallback / Anthropic minimal generation ping
   try {
-    const client = createAIProviderClient(config);
+    const client = createAIProviderClient({ ...config, apiKey: cleanedKey, baseUrl: cleanedBase });
     const res = await client.generate({
-      prompt: 'Reply with OK',
-      maxOutputTokens: 16,
-      temperature: 0,
+      prompt: 'OK',
+      maxOutputTokens: 8,
       timeoutMs: 20_000,
     });
     return { ok: Boolean(res.text !== undefined) };
   } catch (err: unknown) {
     if (err instanceof AIProviderError) {
-      // Rate-limited still proves credentials reached the API validly
       if (err.code === 'QUOTA_EXCEEDED') {
         return { ok: true, errorCode: err.code, message: err.message };
       }

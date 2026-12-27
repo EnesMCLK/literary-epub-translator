@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   createAIProviderClient,
   AIProviderError,
+  verifyProviderConnection,
 } from '../aiProvider';
 import {
   findModelConfig,
@@ -177,5 +178,49 @@ describe('Multi-Provider Adapters & Dynamic Stats Calculator', () => {
     expect(getRecommendedPaidModelId('deepseek')).toBe('deepseek-flash');
     expect(getRecommendedPaidModelId('qwen')).toBe('qwen3.5-plus');
     expect(getRecommendedPaidModelId('gemma')).toBe('gemma-4-31b-it');
+  });
+
+  it('verifies Google keys via zero-token GET /v1beta/models and parses real JSON error messages', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    // Valid key (with accidental quotes/spaces cleaned)
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ models: [{ name: 'models/gemini-helium' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    const okRes = await verifyProviderConnection({
+      providerId: 'google',
+      apiKey: ' "AIzaValidKey123" ',
+      modelId: 'gemini-helium',
+    });
+    expect(okRes.ok).toBe(true);
+    expect(fetchMock.mock.calls[0][0]).toBe('https://generativelanguage.googleapis.com/v1beta/models?pageSize=20');
+    const reqHeaders = fetchMock.mock.calls[0][1]?.headers as Record<string, string>;
+    expect(reqHeaders['x-goog-api-key']).toBe('AIzaValidKey123');
+
+    // Invalid key returns real Google message (NOT opaque httpMeta wrapper)
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: 'API key not valid. Please pass a valid API key.',
+            status: 'INVALID_ARGUMENT',
+          },
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const errRes = await verifyProviderConnection({
+      providerId: 'google',
+      apiKey: 'AIzaInvalid',
+      modelId: 'gemini-helium',
+    });
+    expect(errRes.ok).toBe(false);
+    expect(errRes.errorCode).toBe('AUTH_ERROR');
+    expect(errRes.message).toContain('API key not valid');
+    expect(errRes.message).not.toContain('httpMeta');
   });
 });
